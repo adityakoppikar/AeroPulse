@@ -24,3 +24,23 @@ The existing microSD card must contain aircraft_index.bin, type_database.bin, st
 The baseline preserves the original runtime logic. Existing OpenSky HTTP clients disable TLS certificate verification; fix this before production internet-based OTA. Do not publish firmware built with real credentials because compiled firmware still contains them. Future unattended updates should use device-local persistent configuration, authenticated HTTPS downloads, signed firmware, an OTA-compatible partition layout and rollback validation.
 
 No CI or OTA code is included in this baseline.
+
+## Route information
+
+The optional route overview queries the public ADSBDB callsign endpoint for the
+currently selected aircraft. The returned route is a mapping, not a confirmed
+real-time flight plan. The combined flight overview shows the live ADS-B callsign, two IATA codes
+with a small aircraft silhouette, abbreviated city names, an estimate indicator, and available aircraft
+identity metadata. If either IATA code is missing, the existing identity-only
+overview is used.
+Unknown, ambiguous (multi-leg), or unavailable
+routes fall back to the existing aircraft display. Route data is held only in a
+bounded, expiring RAM cache, not stored on microSD or distributed with firmware.
+
+Route lookup uses ESP-IDF HTTPS certificate-bundle verification and requires a
+network-synchronized clock; if either is unavailable the feature fails closed.
+The existing OpenSky polling and nearest-aircraft selection remain unchanged.
+
+Data source: https://www.adsbdb.com/ (public API). Flight route data credited
+to David Taylor (Edinburgh) and Jim Mason (Glasgow); no permission to redistribute
+the route database is implied.

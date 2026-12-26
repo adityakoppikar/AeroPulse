@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "es8311.h"
+#include "route_resolver.h"
 
 // Private local configuration (copy secrets.example.h to secrets.h).
 #include "secrets.h"
@@ -224,6 +225,8 @@ StringTableHeader stringsHeader;
 StringTableHeader operatorStringsHeader;
 
 FlightWallAircraft currentAircraft;
+RouteInfo currentRoute = {};
+bool routeAvailable = false;
 
 String accessToken;
 unsigned long tokenExpiresAtMs = 0;
@@ -912,6 +915,122 @@ void drawMotionPage()
     drawTrackCompass();
 }
 
+// Original 13x11 top-view aircraft outline: a single-pixel contour,
+// swept main wings, small tailplane, and nose pointing toward destination.
+void drawOverviewRouteSilhouette()
+{
+    static const uint16_t bitmap[11] = {
+        0x0380, 0x0140, 0x18A0, 0x0C90,
+        0x078E, 0x0801, 0x078E, 0x0C90,
+        0x18A0, 0x0140, 0x0380
+    };
+    for (int y = 0; y < 11; ++y)
+        for (int x = 0; x < 13; ++x)
+            if (bitmap[y] & (1U << (12 - x)))
+                display->drawPixel(25 + x, 15 + y, AeroPulseDisplayPalette::identifier);
+}
+
+// Small city names fit into two 24-pixel side columns underneath the route.
+// The center remains reserved for the amber estimate marker.
+uint16_t overviewCityGlyph(char c)
+{
+    static const uint16_t letters[] = {
+        0x2BED, 0x6BAE, 0x3923, 0x6B6E, 0x79A7, 0x79A4, 0x396B,
+        0x5BED, 0x7497, 0x126A, 0x5BAD, 0x4927, 0x5FED, 0x5FFD,
+        0x2B6A, 0x6BA4, 0x2B59, 0x6BAD, 0x388E, 0x7492, 0x5B6F,
+        0x5B6A, 0x5BFD, 0x5AAD, 0x5A92, 0x72A7
+    };
+    static const uint16_t digits[] = {
+        0x7B6F, 0x2C97, 0x62A7, 0x628E, 0x5BC9, 0x798E, 0x39AA,
+        0x7292, 0x2AAA, 0x2ACE
+    };
+    if (c >= 'A' && c <= 'Z') return letters[c - 'A'];
+    if (c >= '0' && c <= '9') return digits[c - '0'];
+    if (c == '.') return 0x0002;
+    if (c == '-') return 0x01C0;
+    return 0;
+}
+
+void drawOverviewCityName(const char* city, int columnX)
+{
+    size_t count = strlen(city);
+    if (!count) return;
+    bool shortened = count > 6;
+    if (shortened) count = 6;
+    const int width = static_cast<int>(count) * 4 - 1;
+    const int startX = columnX + (24 - width) / 2;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const char c = (shortened && i + 1 == count) ? '.' : city[i];
+        const uint16_t glyph = overviewCityGlyph(c);
+        for (int row = 0; row < 5; ++row)
+            for (int col = 0; col < 3; ++col)
+                if (glyph & (1U << (14 - row * 3 - col)))
+                    display->drawPixel(startX + static_cast<int>(i) * 4 + col,
+                                       28 + row, AeroPulseDisplayPalette::label);
+    }
+}
+
+void drawFlightOverviewPage()
+{
+    if (!routeAvailable)
+    {
+        // Preserve the previous adaptive identity-only layout on a route miss.
+        drawIdentityPage();
+        return;
+    }
+
+    beginDisplayPage(currentAircraft.callsign.c_str(),
+                     AeroPulseDisplayPalette::identifier);
+    drawFittedText(currentRoute.origin.iata, 2, 17, AeroPulseDisplayPalette::data, 3);
+    drawOverviewRouteSilhouette();
+    drawFittedText(currentRoute.destination.iata, 45, 17, AeroPulseDisplayPalette::data, 3);
+
+    // Keep city glyphs one pixel inward from the matrix edge.
+    drawOverviewCityName(currentRoute.origin.city, 1);
+    drawOverviewCityName(currentRoute.destination.city, 39);
+
+    // 3x5 amber EST: the route is a mapping, not a verified live flight plan.
+    static const uint16_t estimateGlyphs[] = {0x79A7, 0x388E, 0x7492};
+    for (int i = 0; i < 3; ++i)
+        for (int y = 0; y < 5; ++y)
+            for (int x = 0; x < 3; ++x)
+                if (estimateGlyphs[i] & (1U << (14 - y * 3 - x)))
+                    display->drawPixel(26 + i * 4 + x, 28 + y,
+                                       AeroPulseDisplayPalette::caution);
+    drawSeparator(34, AeroPulseDisplayPalette::divider);
+
+    int y = 37;
+    char inferred[7] = "";
+    if (currentAircraft.registration[0])
+        drawCenteredText(currentAircraft.registration, y, AeroPulseDisplayPalette::identifier);
+    else if (inferredIndianRegistration(inferred))
+        drawDataRow("REG?", inferred, y, AeroPulseDisplayPalette::caution);
+    else if (currentAircraft.icao24.length())
+        drawDataRow("ICAO", currentAircraft.icao24.c_str(), y, AeroPulseDisplayPalette::identifier);
+    y += 9;
+
+    // Prefer the compact type code; full model remains on the aircraft page.
+    String model = compactModelName(currentAircraft.manufacturer, currentAircraft.model);
+    if (currentAircraft.typecode[0]) {
+        drawCenteredText(currentAircraft.typecode, y, AeroPulseDisplayPalette::data);
+        y += 9;
+    } else if (model.length()) {
+        drawCenteredText(model.c_str(), y, AeroPulseDisplayPalette::data);
+        y += 9;
+    }
+    const char* airline = currentAircraft.operatorName[0] ?
+        currentAircraft.operatorName : currentAircraft.operatorIcao;
+    if (airline[0] && y <= 55) {
+        drawCenteredText(airline, y, AeroPulseDisplayPalette::label);
+        y += 9;
+    }
+    if (y <= 55 && (!currentAircraft.registration[0] || !currentAircraft.typecode[0]))
+        drawCenteredText(currentAircraft.registration[0] || currentAircraft.typecode[0] ||
+                         model.length() ? "PARTIAL DB" : "NO AC DATA",
+                         55, AeroPulseDisplayPalette::caution);
+}
+
 constexpr uint8_t DISPLAY_PAGE_COUNT = 4;
 
 void drawCurrentPage()
@@ -923,14 +1042,31 @@ void drawCurrentPage()
     }
 
     if (currentPage == 1 && !hasAircraftDetails()) currentPage = 2;
-
     switch (currentPage)
     {
-        case 0: drawIdentityPage(); break;
+        case 0: drawFlightOverviewPage(); break;
         case 1: drawAircraftDetailsPage(); break;
         case 2: drawPositionPage(); break;
         case 3: drawMotionPage(); break;
-        default: currentPage = 0; drawIdentityPage(); break;
+        default: currentPage = 0; drawFlightOverviewPage(); break;
+    }
+}
+
+void refreshCurrentRoute()
+{
+    RouteInfo route = {};
+    bool wasAvailable = routeAvailable;
+    const bool available = resolveRoute(currentAircraft.available ? currentAircraft.icao24 : String(),
+                                      currentAircraft.available ? currentAircraft.callsign : String(), route);
+    routeAvailable = currentAircraft.available && available &&
+                     route.origin.iata[0] && route.destination.iata[0];
+    if (routeAvailable) currentRoute = route;
+    if (!wasAvailable && routeAvailable) {
+        currentPage = 0;
+        lastPageChangeMs = millis();
+        drawCurrentPage();
+    } else if (wasAvailable && !routeAvailable && currentPage == 0) {
+        drawCurrentPage();
     }
 }
 
@@ -2496,8 +2632,13 @@ void updateFlightWall()
 
     const bool aircraftChanged =
         currentAircraft.available != newAircraft.available ||
-        (newAircraft.available && currentAircraft.icao24 != newAircraft.icao24);
+        (newAircraft.available && (currentAircraft.icao24 != newAircraft.icao24 ||
+                                   currentAircraft.callsign != newAircraft.callsign));
 
+    if (aircraftChanged) {
+        routeAvailable = false;
+        currentRoute = {};
+    }
     currentAircraft =
         newAircraft;
 
@@ -2511,6 +2652,7 @@ void updateFlightWall()
         lastPageChangeMs = millis();
     }
 
+    refreshCurrentRoute();
     drawCurrentPage();
 
     if (!currentAircraft.available)
@@ -2679,6 +2821,7 @@ bool tryCompleteStartup()
 
     Serial.println("Startup complete: database, Wi-Fi and OpenSky ready.");
     drawStatusPage("FLIGHTWALL", "SEARCHING");
+    beginRouteResolver();
     updateFlightWall();
     lastApiRequestMs = millis();
     lastPageChangeMs = millis();
@@ -2752,5 +2895,6 @@ void loop()
         updateFlightWall();
     }
 
+    refreshCurrentRoute();
     delay(20);
 }
