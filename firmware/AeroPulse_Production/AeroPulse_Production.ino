@@ -233,6 +233,13 @@ unsigned long lastPageChangeMs = 0;
 
 uint8_t currentPage = 0;
 
+// Startup readiness is explicit: Arduino calls loop() even when setup() returns early.
+constexpr unsigned long STARTUP_RETRY_MS = 5000UL;
+bool displayReady = false;
+bool databaseReady = false;
+bool startupComplete = false;
+unsigned long lastStartupAttemptMs = 0;
+
 // Wide-body audio alert state
 ES8311 audioCodec;
 I2SClass audioI2S;
@@ -556,59 +563,60 @@ void drawAircraftIcon(
     int centerY,
     uint16_t colour)
 {
-    // Nose
-    display->drawPixel(
-        centerX,
-        centerY - 9,
-        colour
-    );
+    // Original 19x19 top-view airliner silhouette.
+    // Swept wings, tapered fuselage and tailplane, with twin engine pods.
+    // All pixels remain inside the previous icon's drawing area.
+    static const uint32_t silhouette[19] = {
+        0x00200, // .........#.........
+        0x00700, // ........###........
+        0x00700, // ........###........
+        0x00700, // ........###........
+        0x00700, // ........###........
+        0x00700, // ........###........
+        0x04710, // ....#...###...#....
+        0x06FB0, // ....##.#####.##....
+        0x07FF0, // ....###########....
+        0x0FFF8, // ...#############...
+        0x1FFFC, // ..###############..
+        0x3FFFE, // .#################.
+        0x3C71E, // .####...###...####.
+        0x30706, // .##.....###.....##.
+        0x00700, // ........###........
+        0x00F80, // .......#####.......
+        0x01FC0, // ......#######......
+        0x03FE0, // .....#########.....
+        0x03260, // .....##..#..##.....
+    };
 
-    // Fuselage
-    display->drawFastVLine(
-        centerX,
-        centerY - 8,
-        18,
-        colour
-    );
-
-    // Main wings
-    display->drawFastHLine(
-        centerX - 9,
-        centerY - 1,
-        19,
-        colour
-    );
-
-    display->drawFastHLine(
-        centerX - 6,
-        centerY - 2,
-        13,
-        colour
-    );
-
-    // Tailplane
-    display->drawFastHLine(
-        centerX - 4,
-        centerY + 7,
-        9,
-        colour
-    );
-
-    // Wider fuselage
-    display->drawFastVLine(
-        centerX - 1,
-        centerY - 5,
-        11,
-        colour
-    );
-
-    display->drawFastVLine(
-        centerX + 1,
-        centerY - 5,
-        11,
-        colour
-    );
+    for (int row = 0; row < 19; ++row)
+    {
+        for (int col = 0; col < 19; ++col)
+        {
+            if (silhouette[row] & (1UL << (18 - col)))
+            {
+                display->drawPixel(
+                    centerX + col - 9,
+                    centerY + row - 9,
+                    colour
+                );
+            }
+        }
+    }
 }
+
+// =====================================================
+// AeroPulse flight-management-inspired display theme
+// Uniform 5x7 standard lettering for labels and values.
+// =====================================================
+
+struct AeroPulseDisplayPalette
+{
+    static constexpr uint16_t label = 0xEFBF; // #E8F4FF
+    static constexpr uint16_t data = 0x07EC; // #00FF60
+    static constexpr uint16_t identifier = 0x069F; // #00D0FF
+    static constexpr uint16_t divider = 0x3A6C; // #384C60
+    static constexpr uint16_t caution = 0xFD80; // #FFB000
+};
 
 void drawStatusPage(
     const char* heading,
@@ -618,476 +626,311 @@ void drawStatusPage(
     display->setTextWrap(false);
     display->setTextSize(1);
 
-    const uint16_t cyan =
-        display->color565(0, 220, 255);
-
-    const uint16_t white =
-        display->color565(255, 255, 255);
-
-    const uint16_t grey =
-        display->color565(80, 80, 80);
-
     display->setCursor(1, 1);
-    display->setTextColor(cyan);
+    display->setTextColor(AeroPulseDisplayPalette::label);
     printClipped(heading, 10);
 
-    drawSeparator(11, grey);
+    drawSeparator(11, AeroPulseDisplayPalette::divider);
 
     display->setCursor(1, 20);
-    display->setTextColor(white);
+    const bool fault = strstr(message, "FAIL") != nullptr ||
+                       strstr(message, "INVALID") != nullptr;
+    display->setTextColor(fault ? AeroPulseDisplayPalette::caution :
+                                   AeroPulseDisplayPalette::data);
     printClipped(message, 10);
 }
 
 // =====================================================
-// Page 1: Aircraft identity
+// Four-page display: uniform 5x7 text, six-pixel character advance.
 // =====================================================
 
+size_t fittedLength(const char* text, size_t maxCharacters)
+{
+    if (!text) return 0;
+    size_t length = strlen(text);
+    return length < maxCharacters ? length : maxCharacters;
+}
+
+void drawFittedText(const char* text, int x, int y,
+                    uint16_t colour, size_t maxCharacters)
+{
+    if (!text || x < 0 || x >= PANEL_RES_X || y < 0 ||
+        y + 7 > PANEL_RES_Y) return;
+
+    size_t capacity = (PANEL_RES_X - x + 1) / 6;
+    if (maxCharacters > capacity) maxCharacters = capacity;
+    size_t length = fittedLength(text, maxCharacters);
+    display->setCursor(x, y);
+    display->setTextColor(colour);
+    for (size_t i = 0; i < length; ++i)
+    {
+        // A trailing dot indicates that a label was shortened.
+        char ch = (i + 1 == length && text[length] != '\0') ?
+            '.' : static_cast<char>(toupper(static_cast<unsigned char>(text[i])));
+        display->print(ch);
+    }
+}
+
+void drawCenteredText(const char* text, int y, uint16_t colour)
+{
+    size_t length = fittedLength(text, 10);
+    if (length == 0) return;
+    int width = static_cast<int>(length * 6 - 1);
+    drawFittedText(text, (PANEL_RES_X - width) / 2, y, colour, 10);
+}
+
+void beginDisplayPage(const char* title, uint16_t colour)
+{
+    display->clearScreen();
+    display->setTextWrap(false);
+    display->setTextSize(1);
+    drawCenteredText(title, 2, colour);
+    drawSeparator(11, AeroPulseDisplayPalette::divider);
+}
+
+void drawDataRow(const char* label, const char* value, int y,
+                 uint16_t valueColour)
+{
+    // Maximum three label characters here; BODY uses its own four-character row.
+    drawFittedText(label, 2, y, AeroPulseDisplayPalette::label, 4);
+    size_t length = fittedLength(value, 7);
+    if (length == 0) return;
+    int x = PANEL_RES_X - static_cast<int>(length * 6);
+    // Four-character labels need a wider gutter. Current four-character
+    // label (BODY) has at most six value characters.
+    int leftLimit = strlen(label) > 3 ? 27 : 21;
+    if (x < leftLimit) x = leftLimit;
+    drawFittedText(value, x, y, valueColour, 7);
+}
+
+uint16_t dataColour(const char* value)
+{
+    return strcmp(value, "N/A") == 0 ? AeroPulseDisplayPalette::label :
+                                     AeroPulseDisplayPalette::data;
+}
+
+// Registration-like Indian callsigns are a display-only hint, never a database match.
+bool inferredIndianRegistration(char (&registration)[7])
+{
+    const String& callsign = currentAircraft.callsign;
+    if (callsign.length() != 5 || callsign[0] != 'V' || callsign[1] != 'T')
+        return false;
+    for (int i = 2; i < 5; ++i)
+        if (callsign[i] < 'A' || callsign[i] > 'Z') return false;
+    snprintf(registration, sizeof(registration), "VT-%c%c%c",
+             callsign[2], callsign[3], callsign[4]);
+    return true;
+}
+
+bool hasAircraftDetails()
+{
+    return currentAircraft.manufacturer[0] || currentAircraft.model[0] ||
+           currentAircraft.engineCount > 0 || currentAircraft.typeMatch;
+}
+
+// Page 1: retain the full overview for identified aircraft; use a compact
+// identity fallback when the aircraft record is incomplete.
 void drawIdentityPage()
 {
-    display->clearScreen();
-    display->setTextWrap(false);
-    display->setTextSize(1);
+    const bool hasCallsign = currentAircraft.callsign.length() > 0;
+    const char* identifier = hasCallsign ? currentAircraft.callsign.c_str() :
+        (currentAircraft.icao24.length() ? currentAircraft.icao24.c_str() : "UNKNOWN");
+    beginDisplayPage(identifier, hasCallsign ? AeroPulseDisplayPalette::data :
+                     AeroPulseDisplayPalette::identifier);
 
-    const uint16_t cyan =
-        display->color565(0, 220, 255);
-
-    const uint16_t yellow =
-        display->color565(255, 220, 0);
-
-    const uint16_t white =
-        display->color565(255, 255, 255);
-
-    const uint16_t orange =
-        display->color565(255, 120, 0);
-
-    const uint16_t grey =
-        display->color565(80, 80, 80);
-
-    drawAircraftIcon(
-        9,
-        11,
-        cyan
-    );
-
-    // Callsign
-    display->setCursor(21, 1);
-    display->setTextColor(yellow);
-
-    if (currentAircraft.callsign.length() > 0)
+    const char* airline = currentAircraft.operatorName[0] ?
+        currentAircraft.operatorName : currentAircraft.operatorIcao;
+    String model = compactModelName(currentAircraft.manufacturer, currentAircraft.model);
+    if (currentAircraft.registration[0] && currentAircraft.typecode[0] &&
+        airline[0] && model.length())
     {
-        printClipped(
-            currentAircraft.callsign,
-            7
-        );
-    }
-    else
-    {
-        display->print("UNKNOWN");
+        drawAircraftIcon(9, 22, AeroPulseDisplayPalette::identifier);
+        drawFittedText(currentAircraft.registration, 21, 15,
+                       AeroPulseDisplayPalette::identifier, 7);
+        drawFittedText(currentAircraft.typecode, 21, 26,
+                       AeroPulseDisplayPalette::data, 7);
+        drawCenteredText(airline, 42, AeroPulseDisplayPalette::data);
+        drawCenteredText(model.c_str(), 54, AeroPulseDisplayPalette::data);
+        return;
     }
 
-    // Registration
-    display->setCursor(21, 11);
-    display->setTextColor(white);
-
+    // Four compact rows, with the address always available in the fallback.
+    int y = 15;
+    if (hasCallsign && currentAircraft.icao24.length())
+    {
+        drawDataRow("ICAO", currentAircraft.icao24.c_str(), y,
+                    AeroPulseDisplayPalette::identifier);
+        y += 11;
+    }
+    char inferred[7] = "";
     if (currentAircraft.registration[0])
     {
-        printClipped(
-            currentAircraft.registration,
-            7
-        );
+        drawCenteredText(currentAircraft.registration, y, AeroPulseDisplayPalette::identifier);
+        y += 11;
     }
-    else
+    else if (inferredIndianRegistration(inferred))
     {
-        display->print("NO REG");
+        drawDataRow("REG?", inferred, y, AeroPulseDisplayPalette::caution);
+        y += 11;
     }
-
-    // Typecode
-    display->setCursor(21, 21);
-    display->setTextColor(cyan);
-
-    if (currentAircraft.typecode[0])
+    if (airline[0] && y <= 48)
     {
-        printClipped(
-            currentAircraft.typecode,
-            4
-        );
+        drawCenteredText(airline, y, AeroPulseDisplayPalette::data);
+        y += 11;
     }
-    else
+    // Prefer the model if known; otherwise show the available typecode.
+    if (model.length() && y <= 48)
     {
-        display->print("----");
+        drawCenteredText(model.c_str(), y, AeroPulseDisplayPalette::data);
+        y += 11;
     }
-
-    drawSeparator(
-        31,
-        grey
-    );
-
-    // Operator / airline
-    display->setCursor(1, 35);
-    display->setTextColor(orange);
-
-    if (currentAircraft.operatorName[0])
+    else if (currentAircraft.typecode[0] && y <= 48)
     {
-        printClipped(
-            currentAircraft.operatorName,
-            10
-        );
+        drawCenteredText(currentAircraft.typecode, y, AeroPulseDisplayPalette::data);
+        y += 11;
     }
-    else
-    {
-        display->print("OP UNKNOWN");
-    }
-
-    // Compact model
-    String compactModel =
-        compactModelName(
-            currentAircraft.manufacturer,
-            currentAircraft.model
-        );
-
-    display->setCursor(1, 47);
-    display->setTextColor(white);
-
-    if (compactModel.length() > 0)
-    {
-        printClipped(
-            compactModel,
-            10
-        );
-    }
-    else
-    {
-        display->print("NO MODEL");
-    }
+    if (!currentAircraft.registration[0] || !currentAircraft.typecode[0] ||
+        !model.length())
+        drawCenteredText(currentAircraft.registration[0] || currentAircraft.typecode[0] ||
+                         model.length() ? "PARTIAL DB" : "NO AC DATA",
+                         55, AeroPulseDisplayPalette::caution);
 }
 
-// =====================================================
-// Page 2: Telemetry
-// =====================================================
-
-void drawTelemetryPage()
-{
-    display->clearScreen();
-    display->setTextWrap(false);
-    display->setTextSize(1);
-
-    const uint16_t white =
-        display->color565(255, 255, 255);
-
-    const uint16_t cyan =
-        display->color565(0, 220, 255);
-
-    const uint16_t green =
-        display->color565(0, 255, 100);
-
-    const uint16_t yellow =
-        display->color565(255, 220, 0);
-
-    const uint16_t grey =
-        display->color565(90, 90, 90);
-
-    display->setCursor(1, 0);
-    display->setTextColor(cyan);
-    display->print("TELEMETRY");
-
-    drawSeparator(
-        9,
-        grey
-    );
-
-    char buffer[16];
-
-    // Distance
-    display->setCursor(1, 12);
-    display->setTextColor(grey);
-    display->print("DST");
-
-    snprintf(
-        buffer,
-        sizeof(buffer),
-        "%.1fKM",
-        currentAircraft.distanceKm
-    );
-
-    display->setCursor(20, 12);
-    display->setTextColor(green);
-    printClipped(buffer, 7);
-
-    // Altitude
-    display->setCursor(1, 22);
-    display->setTextColor(grey);
-    display->print("ALT");
-
-    if (currentAircraft.hasAltitude)
-    {
-        const int altitudeFeet =
-            lround(
-                currentAircraft.altitudeMetres *
-                3.28084
-            );
-
-        snprintf(
-            buffer,
-            sizeof(buffer),
-            "%dFT",
-            altitudeFeet
-        );
-    }
-    else
-    {
-        strcpy(buffer, "N/A");
-    }
-
-    display->setCursor(20, 22);
-    display->setTextColor(white);
-    printClipped(buffer, 7);
-
-    // Speed
-    display->setCursor(1, 32);
-    display->setTextColor(grey);
-    display->print("SPD");
-
-    if (currentAircraft.hasVelocity)
-    {
-        const int speedKnots =
-            lround(
-                currentAircraft.velocityMps *
-                1.94384
-            );
-
-        snprintf(
-            buffer,
-            sizeof(buffer),
-            "%dKT",
-            speedKnots
-        );
-    }
-    else
-    {
-        strcpy(buffer, "N/A");
-    }
-
-    display->setCursor(20, 32);
-    display->setTextColor(white);
-    printClipped(buffer, 7);
-
-    // Heading
-    display->setCursor(1, 42);
-    display->setTextColor(grey);
-    display->print("HDG");
-
-    if (currentAircraft.hasHeading)
-    {
-        int heading =
-            lround(
-                currentAircraft.headingDegrees
-            );
-
-        heading =
-            ((heading % 360) + 360) % 360;
-
-        snprintf(
-            buffer,
-            sizeof(buffer),
-            "%03d",
-            heading
-        );
-    }
-    else
-    {
-        strcpy(buffer, "N/A");
-    }
-
-    display->setCursor(20, 42);
-    display->setTextColor(yellow);
-    printClipped(buffer, 7);
-
-    // Vertical speed
-    display->setCursor(1, 52);
-    display->setTextColor(grey);
-    display->print("V/S");
-
-    if (currentAircraft.hasVerticalRate)
-    {
-        const int verticalRateFpm =
-            lround(
-                currentAircraft.verticalRateMps *
-                196.8504
-            );
-
-        snprintf(
-            buffer,
-            sizeof(buffer),
-            "%d",
-            verticalRateFpm
-        );
-    }
-    else
-    {
-        strcpy(buffer, "N/A");
-    }
-
-    display->setCursor(20, 52);
-    display->setTextColor(white);
-    printClipped(buffer, 7);
-}
-
-// =====================================================
-// Page 3: Aircraft details
-// =====================================================
-
+// Page 2: only render fields which are actually known.
 void drawAircraftDetailsPage()
 {
-    display->clearScreen();
-    display->setTextWrap(false);
-    display->setTextSize(1);
-
-    const uint16_t white =
-        display->color565(255, 255, 255);
-
-    const uint16_t cyan =
-        display->color565(0, 220, 255);
-
-    const uint16_t orange =
-        display->color565(255, 120, 0);
-
-    const uint16_t green =
-        display->color565(0, 255, 100);
-
-    const uint16_t grey =
-        display->color565(90, 90, 90);
-
-    display->setCursor(1, 0);
-    display->setTextColor(cyan);
-    display->print("AIRCRAFT");
-
-    drawSeparator(
-        9,
-        grey
-    );
-
-    // Manufacturer
-    display->setCursor(1, 12);
-    display->setTextColor(orange);
-
+    beginDisplayPage("AIRCRAFT", AeroPulseDisplayPalette::label);
     if (currentAircraft.manufacturer[0])
-    {
-        printClipped(
-            currentAircraft.manufacturer,
-            10
-        );
-    }
-    else
-    {
-        display->print("UNKNOWN");
-    }
+        drawCenteredText(currentAircraft.manufacturer, 16, AeroPulseDisplayPalette::data);
 
-    // Model
-    String compactModel =
-        compactModelName(
-            currentAircraft.manufacturer,
-            currentAircraft.model
-        );
-
-    display->setCursor(1, 22);
-    display->setTextColor(white);
-
-    if (compactModel.length() > 0)
-    {
-        printClipped(
-            compactModel,
-            10
-        );
-    }
-    else
-    {
-        display->print("NO MODEL");
-    }
-
-    // Family
-    display->setCursor(1, 32);
-    display->setTextColor(cyan);
-    display->print("FAM ");
-
-    if (currentAircraft.family[0])
-    {
-        printClipped(
-            currentAircraft.family,
-            6
-        );
-    }
-    else
-    {
-        display->print("N/A");
-    }
-
-    // Engine count
-    display->setCursor(1, 42);
-    display->setTextColor(green);
+    String model = compactModelName(currentAircraft.manufacturer, currentAircraft.model);
+    if (model.length())
+        drawCenteredText(model.c_str(), 27, AeroPulseDisplayPalette::identifier);
 
     if (currentAircraft.engineCount > 0)
     {
-        display->print(
-            currentAircraft.engineCount
-        );
-
-        display->print(" ENGINES");
+        char buffer[16];
+        snprintf(buffer, sizeof(buffer), "%u", static_cast<unsigned int>(currentAircraft.engineCount));
+        drawDataRow("ENG", buffer, 42, AeroPulseDisplayPalette::data);
     }
-    else
-    {
-        display->print("ENG UNKNOWN");
-    }
-
-    // Body type
-    display->setCursor(1, 52);
-
-    if (!currentAircraft.typeMatch)
-    {
-        display->setTextColor(white);
-        display->print("BODY N/A");
-    }
-    else if (currentAircraft.wideBody)
-    {
-        display->setTextColor(green);
-        display->print("WIDE BODY");
-    }
-    else
-    {
-        display->setTextColor(white);
-        display->print("NARROW");
-    }
+    if (currentAircraft.typeMatch)
+        drawDataRow("BODY", currentAircraft.wideBody ? "WIDE" : "NARROW",
+                    53, AeroPulseDisplayPalette::data);
 }
+
+// Page 3: proximity, barometric altitude and vertical speed.
+void drawPositionPage()
+{
+    beginDisplayPage("POSITION", AeroPulseDisplayPalette::label);
+    char buffer[24];
+    snprintf(buffer, sizeof(buffer), "%.1fKM", currentAircraft.distanceKm);
+    // Preserve the full number if the formatted value is wider than the value column.
+    if (strlen(buffer) > 7)
+        snprintf(buffer, sizeof(buffer), "%.0fKM", currentAircraft.distanceKm);
+    drawDataRow("DST", strlen(buffer) <= 7 ? buffer : "N/A", 17,
+                strlen(buffer) <= 7 ? AeroPulseDisplayPalette::data : AeroPulseDisplayPalette::label);
+
+    if (currentAircraft.hasAltitude)
+        snprintf(buffer, sizeof(buffer), "%ldFT", lround(currentAircraft.altitudeMetres * 3.28084));
+    else
+        strcpy(buffer, "N/A");
+    if (strlen(buffer) > 7)
+    {
+        snprintf(buffer, sizeof(buffer), "%ld", lround(currentAircraft.altitudeMetres * 3.28084));
+        drawDataRow("FT", strlen(buffer) <= 7 ? buffer : "N/A", 32,
+                    strlen(buffer) <= 7 ? AeroPulseDisplayPalette::data : AeroPulseDisplayPalette::label);
+    }
+    else
+        drawDataRow("ALT", buffer, 32, dataColour(buffer));
+
+    if (currentAircraft.hasVerticalRate)
+        snprintf(buffer, sizeof(buffer), "%ldFPM", lround(currentAircraft.verticalRateMps * 196.8504));
+    else
+        strcpy(buffer, "N/A");
+
+    // Large climb/descent rates need four or five digits. Move the unit to
+    // the label rather than clipping digits or silently rounding the measurement.
+    if (strlen(buffer) > 7)
+    {
+        snprintf(buffer, sizeof(buffer), "%ld", lround(currentAircraft.verticalRateMps * 196.8504));
+        drawDataRow("FPM", strlen(buffer) <= 7 ? buffer : "N/A", 47,
+                    strlen(buffer) <= 7 ? AeroPulseDisplayPalette::data : AeroPulseDisplayPalette::label);
+    }
+    else
+        drawDataRow("V/S", buffer, 47, dataColour(buffer));
+}
+
+// Page 4: ground speed and true track with a north-up track arrow.
+void drawTrackCompass()
+{
+    constexpr int cx = 32;
+    constexpr int cy = 51;
+    constexpr int radius = 8;
+    display->drawCircle(cx, cy, radius, AeroPulseDisplayPalette::divider);
+    drawFittedText("N", 29, 35, AeroPulseDisplayPalette::label, 1);
+    if (!currentAircraft.hasHeading || !isfinite(currentAircraft.headingDegrees))
+        return;
+
+    // OpenSky state[10] is true track, clockwise from true north.
+    const double angle = currentAircraft.headingDegrees * 0.017453292519943295;
+    const double sx = sin(angle);
+    const double sy = -cos(angle);
+    const double px = cos(angle);
+    const double py = sin(angle);
+    int tipX = cx + lround(7 * sx);
+    int tipY = cy + lround(7 * sy);
+    int baseX = cx - lround(3 * sx);
+    int baseY = cy - lround(3 * sy);
+    display->drawLine(cx - lround(7 * sx), cy - lround(7 * sy),
+                      tipX, tipY, AeroPulseDisplayPalette::identifier);
+    display->fillTriangle(tipX, tipY,
+        baseX + lround(3 * px), baseY + lround(3 * py),
+        baseX - lround(3 * px), baseY - lround(3 * py),
+        AeroPulseDisplayPalette::identifier);
+}
+
+void drawMotionPage()
+{
+    beginDisplayPage("MOTION", AeroPulseDisplayPalette::label);
+    char buffer[16];
+    if (currentAircraft.hasVelocity)
+        snprintf(buffer, sizeof(buffer), "%ldKT", lround(currentAircraft.velocityMps * 1.94384));
+    else
+        strcpy(buffer, "N/A");
+    drawDataRow("SPD", strlen(buffer) <= 7 ? buffer : "N/A", 16,
+                strlen(buffer) <= 7 ? dataColour(buffer) : AeroPulseDisplayPalette::label);
+
+    if (currentAircraft.hasHeading && isfinite(currentAircraft.headingDegrees))
+    {
+        int track = static_cast<int>(lround(currentAircraft.headingDegrees));
+        track = (track % 360 + 360) % 360;
+        snprintf(buffer, sizeof(buffer), "%03d", track);
+    }
+    else
+        strcpy(buffer, "N/A");
+    drawDataRow("TRK", buffer, 28, dataColour(buffer));
+    drawTrackCompass();
+}
+
+constexpr uint8_t DISPLAY_PAGE_COUNT = 4;
 
 void drawCurrentPage()
 {
     if (!currentAircraft.available)
     {
-        drawStatusPage(
-            "FLIGHTWALL",
-            "SEARCHING"
-        );
-
+        drawStatusPage("FLIGHTWALL", "SEARCHING");
         return;
     }
 
+    if (currentPage == 1 && !hasAircraftDetails()) currentPage = 2;
+
     switch (currentPage)
     {
-        case 0:
-            drawIdentityPage();
-            break;
-
-        case 1:
-            drawTelemetryPage();
-            break;
-
-        case 2:
-            drawAircraftDetailsPage();
-            break;
-
-        default:
-            currentPage = 0;
-            drawIdentityPage();
-            break;
+        case 0: drawIdentityPage(); break;
+        case 1: drawAircraftDetailsPage(); break;
+        case 2: drawPositionPage(); break;
+        case 3: drawMotionPage(); break;
+        default: currentPage = 0; drawIdentityPage(); break;
     }
 }
 
@@ -1426,8 +1269,12 @@ bool readCommonHeader(
         ) &&
         header.formatVersion == 1 &&
         header.headerSize == 24 &&
+        header.recordCount > 0 &&
         header.recordSize ==
-            expectedRecordSize;
+            expectedRecordSize &&
+        static_cast<uint64_t>(header.headerSize) +
+            static_cast<uint64_t>(header.recordCount) *
+            header.recordSize <= file.size();
 }
 
 bool readStringHeaderFor(
@@ -1600,16 +1447,15 @@ bool initializeDatabase()
             sizeof(operatorHeader)
         ) == sizeof(operatorHeader))
     {
-        const uint32_t expectedSize =
+        const uint64_t expectedSize =
             operatorHeader.headerSize +
-            operatorHeader.recordCount *
-            static_cast<uint32_t>(
-                operatorHeader.recordSize
-            );
+            static_cast<uint64_t>(operatorHeader.recordCount) *
+            operatorHeader.recordSize;
 
         operatorValid =
             operatorHeader.formatVersion == 1 &&
             operatorHeader.headerSize == 24 &&
+            operatorHeader.recordCount > 0 &&
             operatorHeader.recordSize ==
                 sizeof(OperatorRecord) &&
             expectedSize == operatorFile.size() &&
@@ -1741,8 +1587,10 @@ bool readAircraftRecordAt(
 bool findAircraft(
     uint32_t targetIcao,
     AircraftRecord& result,
-    uint32_t& iterations)
+    uint32_t& iterations,
+    bool& readError)
 {
+    readError = false;
     uint32_t low = 0;
     uint32_t high =
         aircraftHeader.recordCount;
@@ -1763,6 +1611,10 @@ bool findAircraft(
                 middle,
                 candidate))
         {
+            readError = true;
+            Serial.printf("ERROR: Aircraft DB read failed at record %lu of %lu.\n",
+                static_cast<unsigned long>(middle),
+                static_cast<unsigned long>(aircraftHeader.recordCount));
             return false;
         }
 
@@ -2528,6 +2380,7 @@ bool parseNearestAircraft(
 
     AircraftRecord aircraftRecord;
     uint32_t iterations = 0;
+    bool readError = false;
 
     const unsigned long lookupStarted =
         micros();
@@ -2536,13 +2389,15 @@ bool parseNearestAircraft(
         findAircraft(
             numericIcao,
             aircraftRecord,
-            iterations
+            iterations,
+            readError
         );
 
     if (!result.databaseMatch)
     {
         Serial.printf(
-            "Aircraft not found after %lu iterations.\n",
+            readError ? "Aircraft lookup aborted after %lu iterations.\n" :
+                        "Aircraft not found after %lu iterations.\n",
             static_cast<unsigned long>(
                 iterations
             )
@@ -2639,6 +2494,10 @@ void updateFlightWall()
         return;
     }
 
+    const bool aircraftChanged =
+        currentAircraft.available != newAircraft.available ||
+        (newAircraft.available && currentAircraft.icao24 != newAircraft.icao24);
+
     currentAircraft =
         newAircraft;
 
@@ -2646,9 +2505,11 @@ void updateFlightWall()
         currentAircraft
     );
 
-    currentPage = 0;
-    lastPageChangeMs =
-        millis();
+    if (aircraftChanged)
+    {
+        currentPage = 0;
+        lastPageChangeMs = millis();
+    }
 
     drawCurrentPage();
 
@@ -2760,7 +2621,7 @@ void updateFlightWall()
     if (currentAircraft.hasHeading)
     {
         Serial.printf(
-            "Heading      : %.1f degrees\n",
+            "True track   : %.1f degrees\n",
             currentAircraft.headingDegrees
         );
     }
@@ -2769,6 +2630,60 @@ void updateFlightWall()
 // =====================================================
 // Arduino lifecycle
 // =====================================================
+
+// Release partial SD initialization before retrying. Never search unvalidated headers.
+void resetDatabaseAfterFailure()
+{
+    if (aircraftFile) aircraftFile.close();
+    if (typeFile) typeFile.close();
+    if (stringsFile) stringsFile.close();
+    if (operatorFile) operatorFile.close();
+    if (operatorStringsFile) operatorStringsFile.close();
+    SD_MMC.end();
+
+    aircraftHeader = {};
+    typeHeader = {};
+    operatorHeader = {};
+    stringsHeader = {};
+    operatorStringsHeader = {};
+    databaseReady = false;
+}
+
+bool tryCompleteStartup()
+{
+    if (!databaseReady)
+    {
+        if (!initializeDatabase())
+        {
+            resetDatabaseAfterFailure();
+            Serial.println("Startup: database unavailable; will retry.");
+            drawStatusPage("DATABASE", "RETRY");
+            return false;
+        }
+        databaseReady = true;
+    }
+
+    // Local database readiness no longer depends on Wi-Fi connecting on time.
+    if (!connectToWiFi())
+    {
+        Serial.println("Startup: Wi-Fi unavailable; will retry.");
+        return false;
+    }
+
+    if (!ensureValidToken())
+    {
+        drawStatusPage("OPENSKY", "AUTH FAIL");
+        Serial.println("Startup: authentication unavailable; will retry.");
+        return false;
+    }
+
+    Serial.println("Startup complete: database, Wi-Fi and OpenSky ready.");
+    drawStatusPage("FLIGHTWALL", "SEARCHING");
+    updateFlightWall();
+    lastApiRequestMs = millis();
+    lastPageChangeMs = millis();
+    return true;
+}
 
 void setup()
 {
@@ -2782,45 +2697,18 @@ void setup()
 
     if (!initializeDisplay())
     {
+        Serial.println("Startup: display initialization failed.");
         return;
     }
+
+    displayReady = true;
 
     // Initialize audio after the HUB75 display so the two
     // peripherals receive separate available hardware resources.
     initializeAudio();
 
-    if (!connectToWiFi())
-    {
-        return;
-    }
-
-    if (!initializeDatabase())
-    {
-        return;
-    }
-
-    if (!ensureValidToken())
-    {
-        drawStatusPage(
-            "OPENSKY",
-            "AUTH FAIL"
-        );
-
-        return;
-    }
-
-    drawStatusPage(
-        "FLIGHTWALL",
-        "SEARCHING"
-    );
-
-    updateFlightWall();
-
-    lastApiRequestMs =
-        millis();
-
-    lastPageChangeMs =
-        millis();
+    startupComplete = tryCompleteStartup();
+    lastStartupAttemptMs = millis();
 }
 
 void loop()
@@ -2828,13 +2716,30 @@ void loop()
     const unsigned long now =
         millis();
 
+    if (!displayReady)
+    {
+        delay(1000);
+        return;
+    }
+
+    if (!startupComplete)
+    {
+        if (now - lastStartupAttemptMs >= STARTUP_RETRY_MS)
+        {
+            startupComplete = tryCompleteStartup();
+            lastStartupAttemptMs = millis();
+        }
+        delay(20);
+        return;
+    }
+
     if (now - lastPageChangeMs >=
         PAGE_DURATION_MS)
     {
         lastPageChangeMs = now;
 
         currentPage =
-            (currentPage + 1) % 3;
+            (currentPage + 1) % DISPLAY_PAGE_COUNT;
 
         drawCurrentPage();
     }
