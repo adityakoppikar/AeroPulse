@@ -1,0 +1,26 @@
+# Local credentials and reference coordinates
+secrets.h
+.env
+.env.*
+!.env.example
+
+# Arduino/PlatformIO generated outputs and firmware containing local secrets
+build/
+.pio/
+*.bin
+*.elf
+*.hex
+*.map
+*.uf2
+*.eep
+*.zip
+
+# Local data
+sdcard/
+data/
+
+# Local editor/OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
